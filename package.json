@@ -1,0 +1,10 @@
+{
+  "name": "claude-watch-and-copy",
+  "version": "1.0.0",
+  "description": "Let Claude Code watch a video with sound, write a style sheet, and record HTML animations frame by frame.",
+  "type": "module",
+  "license": "MIT",
+  "dependencies": {
+    "@remotion/renderer": "^4.0.0"
+  }
+}

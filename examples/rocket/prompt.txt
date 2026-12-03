@@ -1,0 +1,1 @@
+Create an HTML/CSS/JS animation of a rocket that launches from a launch pad, climbs through the clouds into space, circles the Earth once, then comes back down and lands on the same pad, in a seamless 6-second loop.

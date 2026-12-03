@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rocket Orbit Loop</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #02030a; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+</style>
+</head>
+<body>
+<canvas id="scene" role="img" aria-label="A rocket launches from a pad, climbs through clouds, circles Earth once and lands back on the same pad"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const LOOP_MS = 6000;
+  const TAU = Math.PI * 2;
+  const NOZZLE = 5.6;                       // nozzle distance from rocket centre, in rocket units
+  const PHASE = { ascend: 0.08, climbed: 0.26, orbitEnd: 0.66, land: 0.92 };
+
+  const canvas = document.getElementById('scene');
+  const ctx = canvas.getContext('2d');
+
+  // ---------- helpers ----------
+  const clamp01 = v => (v < 0 ? 0 : v > 1 ? 1 : v);
+  const smooth = (a, b, x) => { const t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const wrap1 = v => ((v % 1) + 1) % 1;
+  const rand = n => { const s = Math.sin(n * 12.9898 + 78.233) * 43758.5453; return s - Math.floor(s); };
+
+  // Earth decoration (in units of Earth radius; x,y = centre offset)
+  const LAND = [
+    { x: -0.42, y: -0.18, rx: 0.22, ry: 0.13, rot: 0.4 },
+    { x: -0.12, y:  0.12, rx: 0.17, ry: 0.26, rot: -0.2 },
+    { x:  0.32, y:  0.18, rx: 0.20, ry: 0.12, rot: 0.3 },
+    { x:  0.05, y:  0.50, rx: 0.26, ry: 0.10, rot: 0 },
+    { x:  0.42, y: -0.35, rx: 0.12, ry: 0.08, rot: 0.5 },
+    { x:  0.00, y: -0.93, rx: 0.50, ry: 0.12, rot: 0 }     // land under the pad
+  ];
+  const EARTH_CLOUDS = [[-0.55, -0.2], [-0.2, 0.25], [0.25, -0.35], [0.5, 0.2], [-0.1, -0.6]];
+
+  // ---------- scene state ----------
+  let W, H, E, cx, cy, Ro, U, PAD_H, restR;
+  let stars = [], clouds = [];
+  let t0 = performance.now();
+
+  // Particles are defined by a birth phase and a life, both in loop phase units,
+  // so they repeat exactly every loop.
+  const particles = [];
+  const spawn = (kind, count, b0, b1, life, seed) => {
+    for (let i = 0; i < count; i++) {
+      const s = seed + i * 5;
+      particles.push({
+        kind,
+        b: b0 + (b1 - b0) * rand(s + 1),
+        L: life * (0.7 + 0.6 * rand(s + 2)),
+        a: rand(s + 3) * 2 - 1,
+        c: rand(s + 4),
+        d: rand(s + 5)
+      });
+    }
+  };
+  spawn('smoke',   22, 0.04, 0.10, 0.42, 1000);
+  spawn('dust',    16, 0.915, 0.93, 0.12, 2000);
+  spawn('exhaust', 40, 0.03, 0.26, 0.10, 3000);
+  spawn('exhaust', 26, 0.66, 0.90, 0.10, 4000);
+  spawn('wisp',    26, 0.10, 0.25, 0.25, 5000);
+  spawn('wisp',    24, 0.70, 0.90, 0.25, 6000);
+
+  function layout() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    E = Math.min(H * 0.22, W * 0.22);       // Earth radius
+    cx = W / 2;
+    cy = H * 0.56;                          // Earth centre
+    Ro = E * 1.8;                           // orbit radius (above the clouds)
+    U = E * 0.042;                          // one rocket unit
+    PAD_H = U * 1.6;
+    restR = E + PAD_H + 5.6 * U;            // rocket centre when standing on the pad
+
+    stars = Array.from({ length: 220 }, (_, i) => ({
+      x: rand(i * 3 + 1) * W,
+      y: rand(i * 3 + 2) * H,
+      r: 0.4 + rand(i * 3 + 3) * 1.2,
+      ph: rand(i + 500) * TAU
+    }));
+
+    clouds = Array.from({ length: 26 }, (_, i) => {
+      const size = E * (0.07 + rand(i + 37) * 0.07);
+      const puffs = Array.from({ length: 5 }, (_, k) => ({
+        dx: (rand(i * 9 + k + 50) - 0.5) * 2 * size,
+        dy: (rand(i * 9 + k + 70) - 0.5) * size * 0.5,
+        r: size * (0.45 + rand(i * 9 + k + 90) * 0.4)
+      }));
+      return {
+        ang: (rand(i + 11) * 2 - 1) * 1.3,            // angle from straight up
+        alt: E * (0.03 + rand(i + 23) * 0.6),         // height above the surface
+        ph: rand(i + 41) * TAU,
+        puffs
+      };
+    });
+  }
+
+  // ---------- motion ----------
+  // Rocket centre radius and angle. Angle 0 = straight above the pad, increasing clockwise.
+  function kin(p) {
+    if (p < PHASE.ascend) return [restR, 0];
+    if (p < PHASE.climbed) return [lerp(restR, Ro, smooth(PHASE.ascend, PHASE.climbed, p)), 0];
+    if (p < PHASE.orbitEnd) {
+      return [Ro, TAU * (p - PHASE.climbed) / (PHASE.orbitEnd - PHASE.climbed)];
+    }
+    if (p < PHASE.land) return [lerp(Ro, restR, smooth(PHASE.orbitEnd, PHASE.land, p)), TAU];
+    return [restR, TAU];
+  }
+
+  function posOf(p) {
+    const [r, a] = kin(p);
+    return { x: cx + r * Math.sin(a), y: cy - r * Math.cos(a) };
+  }
+
+  // Main engine thrust, 0..1 (ignition and climb, then retro burn for landing)
+  function thrust(p) {
+    const ign = smooth(0.02, 0.08, p) * (1 - smooth(0.26, 0.29, p));
+    const retro = 0.55 * smooth(0.66, 0.70, p) * (1 - smooth(0.90, 0.92, p));
+    return ign + retro;
+  }
+
+  function stateAt(p) {
+    p = wrap1(p);
+    const [r, a] = kin(p);
+    const pos = { x: cx + r * Math.sin(a), y: cy - r * Math.cos(a) };
+
+    // Nose follows the direction of travel during the orbit, upright otherwise
+    const q1 = posOf(p - 0.002), q2 = posOf(p + 0.002);
+    const k = smooth(PHASE.climbed, PHASE.climbed + 0.06, p) * (1 - smooth(0.62, 0.68, p));
+    const rot = Math.atan2(q2.x - q1.x, -(q2.y - q1.y)) * k;
+
+    // Small shake during ignition, before lift-off
+    const shakeAmp = smooth(0.02, 0.08, p) * (1 - smooth(0.08, 0.10, p)) * 0.4 * U;
+    const shake = shakeAmp * Math.sin(TAU * p * 61);
+
+    // Landing legs: folded for flight, unfolded near the pad
+    const legs = p < 0.5 ? 1 - smooth(0.05, 0.09, p) : smooth(0.80, 0.90, p);
+
+    return { x: pos.x + shake, y: pos.y, r, rot, legs, T: thrust(p) };
+  }
+
+  // ---------- drawing ----------
+  function drawSky(p) {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#010207');
+    g.addColorStop(0.65, '#06102a');
+    g.addColorStop(1, '#0d2a5c');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.fillStyle = '#ffffff';
+    for (const s of stars) {
+      ctx.globalAlpha = 0.3 + 0.6 * (0.5 + 0.5 * Math.sin(TAU * p + s.ph));
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.r, 0, TAU);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawEarth(p) {
+    // Atmosphere glow
+    let g = ctx.createRadialGradient(cx, cy, E * 0.97, cx, cy, E * 1.14);
+    g.addColorStop(0, 'rgba(130,200,255,0.6)');
+    g.addColorStop(0.4, 'rgba(80,150,255,0.2)');
+    g.addColorStop(1, 'rgba(80,150,255,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(cx, cy, E * 1.14, 0, TAU);
+    ctx.fill();
+
+    // Ocean
+    g = ctx.createRadialGradient(cx - E * 0.35, cy - E * 0.4, E * 0.05, cx, cy, E);
+    g.addColorStop(0, '#7fd0ff');
+    g.addColorStop(0.45, '#1e74cc');
+    g.addColorStop(1, '#06204a');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(cx, cy, E, 0, TAU);
+    ctx.fill();
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, E, 0, TAU);
+    ctx.clip();
+
+    // Land
+    ctx.fillStyle = 'rgba(74,140,72,0.95)';
+    for (const L of LAND) {
+      ctx.beginPath();
+      ctx.ellipse(cx + L.x * E, cy + L.y * E, L.rx * E, L.ry * E, L.rot, 0, TAU);
+      ctx.fill();
+    }
+
+    // Drifting cloud cover over the disc
+    ctx.fillStyle = 'rgba(255,255,255,0.22)';
+    EARTH_CLOUDS.forEach((c, i) => {
+      ctx.beginPath();
+      ctx.ellipse(cx + (c[0] + 0.06 * Math.sin(TAU * p + i)) * E, cy + c[1] * E,
+                  0.3 * E, 0.07 * E, 0, 0, TAU);
+      ctx.fill();
+    });
+
+    // Shade toward the limb
+    g = ctx.createRadialGradient(cx - E * 0.2, cy - E * 0.3, E * 0.6, cx, cy, E);
+    g.addColorStop(0, 'rgba(0,0,0,0)');
+    g.addColorStop(1, 'rgba(0,10,40,0.55)');
+    ctx.fillStyle = g;
+    ctx.fillRect(cx - E, cy - E, 2 * E, 2 * E);
+    ctx.restore();
+  }
+
+  function drawClouds(p) {
+    for (const c of clouds) {
+      const r = E + c.alt;
+      const drift = E * 0.05 * Math.sin(TAU * p + c.ph);
+      const x = cx + r * Math.sin(c.ang) + drift;
+      const y = cy - r * Math.cos(c.ang);
+
+      ctx.fillStyle = 'rgba(160,180,210,0.35)';
+      for (const pf of c.puffs) {
+        ctx.beginPath();
+        ctx.arc(x + pf.dx, y + pf.dy + pf.r * 0.3, pf.r, 0, TAU);
+        ctx.fill();
+      }
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';
+      for (const pf of c.puffs) {
+        ctx.beginPath();
+        ctx.arc(x + pf.dx, y + pf.dy, pf.r * 0.92, 0, TAU);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawPad(p) {
+    const sy = cy - E;   // surface point under the pad
+
+    // Tower
+    const tx = cx - 6.8 * U;
+    ctx.fillStyle = '#7d8798';
+    ctx.fillRect(tx, sy - 12 * U, 1.2 * U, 12 * U);
+    for (let i = 1; i < 6; i++) ctx.fillRect(tx - 0.6 * U, sy - i * 2 * U, 2.4 * U, 0.3 * U);
+    // Gantry arm (ends clear of the rocket's fins)
+    ctx.fillRect(tx, sy - 9.5 * U, 3.6 * U, 0.8 * U);
+
+    // Warning light
+    const blink = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(TAU * p * 3));
+    ctx.fillStyle = `rgba(255,70,60,${blink.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(tx + 0.6 * U, sy - 12 * U, 0.45 * U, 0, TAU);
+    ctx.fill();
+
+    // Platform
+    ctx.fillStyle = '#596170';
+    ctx.fillRect(cx - 4.5 * U, sy - PAD_H, 9 * U, PAD_H);
+    ctx.fillStyle = '#3c4350';
+    ctx.fillRect(cx - 4.5 * U, sy - 0.35 * U, 9 * U, 0.35 * U);
+  }
+
+  // Exhaust, smoke and dust sit behind the rocket; cloud wisps sit in front
+  function drawEffects(p, layer) {
+    for (const q of particles) {
+      if (layer === 'front' ? q.kind !== 'wisp' : q.kind === 'wisp') continue;
+      const age = wrap1(p - q.b);
+      if (age > q.L) continue;
+      const t = age / q.L;
+
+      if (q.kind === 'smoke' || q.kind === 'dust') {
+        const dust = q.kind === 'dust';
+        const side = q.a < 0 ? -1 : 1;
+        const x = cx + side * (4.5 * U + E * (dust ? 0.25 : 0.4) * t * (0.5 + Math.abs(q.a)));
+        const y = cy - E - (dust ? 0.5 * U : PAD_H * 0.5 + E * 0.25 * t * (0.5 + q.c));
+        const rad = U * (dust ? 2 + 4 * t * (0.5 + q.c) : 1.6 + 5 * t * (0.5 + q.c));
+        ctx.fillStyle = dust
+          ? `rgba(214,196,166,${(0.45 * (1 - t)).toFixed(3)})`
+          : `rgba(228,230,236,${(0.5 * (1 - t)).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(x, y, rad, 0, TAU);
+        ctx.fill();
+      } else if (q.kind === 'exhaust') {
+        const s = stateAt(q.b);
+        if (s.T < 0.05) continue;
+        const c = Math.cos(s.rot), sn = Math.sin(s.rot);
+        const nx = s.x - sn * NOZZLE * U;      // nozzle position at birth
+        const ny = s.y + c * NOZZLE * U;
+        const len = U * (2 + 6 * q.c) * t;     // travels along the exhaust direction
+        const sp = q.a * 2.2 * U * t;          // spreads sideways
+        const x = nx - sn * len + c * sp;
+        const y = ny + c * len + sn * sp;
+        const rad = U * (0.7 + 1.9 * t) * (0.7 + 0.5 * q.d);
+        const r = Math.round(255), g = Math.round(170 - 60 * t), b = Math.round(100 + 60 * t);
+        ctx.fillStyle = `rgba(${r},${g},${b},${(0.75 * (1 - t) * s.T).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(x, y, rad, 0, TAU);
+        ctx.fill();
+      } else if (q.kind === 'wisp') {
+        const s = stateAt(q.b);
+        if (s.r > 1.75 * E) continue;          // only inside the cloud layer
+        const ang = q.a * Math.PI;
+        const d = U * (3 + 6 * t) * (0.5 + q.c);
+        const x = s.x + Math.cos(ang) * d;
+        const y = s.y + Math.sin(ang) * d + U * 2 * t;
+        ctx.fillStyle = `rgba(255,255,255,${(0.4 * Math.sin(Math.PI * t)).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(x, y, U * (2 + 4 * t) * (0.6 + q.d * 0.6), 0, TAU);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawFlame(T, p) {
+    const flick = 0.9 + 0.08 * Math.sin(TAU * p * 83) + 0.05 * Math.sin(TAU * p * 131);
+    const L = (3.5 + 4 * T) * flick;           // flame length in rocket units
+    const w = 0.85 + 0.35 * T;
+    const g = ctx.createLinearGradient(0, NOZZLE, 0, NOZZLE + L);
+    g.addColorStop(0, 'rgba(255,248,220,0.95)');
+    g.addColorStop(0.35, 'rgba(255,160,60,0.9)');
+    g.addColorStop(1, 'rgba(255,70,20,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(-w, NOZZLE - 0.2);
+    ctx.quadraticCurveTo(-w * 0.55, NOZZLE + L * 0.6, 0, NOZZLE + L);
+    ctx.quadraticCurveTo(w * 0.55, NOZZLE + L * 0.6, w, NOZZLE - 0.2);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function bodyPath() {
+    ctx.beginPath();
+    ctx.moveTo(0, -5.2);
+    ctx.bezierCurveTo(1.3, -4.6, 1.3, -2.6, 1.3, -1.8);
+    ctx.lineTo(1.3, 3.4);
+    ctx.lineTo(1.1, 4.6);
+    ctx.lineTo(-1.1, 4.6);
+    ctx.lineTo(-1.3, 3.4);
+    ctx.lineTo(-1.3, -1.8);
+    ctx.bezierCurveTo(-1.3, -2.6, -1.3, -4.6, 0, -5.2);
+    ctx.closePath();
+  }
+
+  function drawRocket(s, p) {
+    ctx.save();
+    ctx.translate(s.x, s.y);
+    ctx.rotate(s.rot);
+    ctx.scale(U, U);
+
+    // Landing legs (behind the body)
+    if (s.legs > 0.01) {
+      ctx.strokeStyle = '#cfd7e3';
+      ctx.lineWidth = 0.28;
+      ctx.lineCap = 'round';
+      for (const sd of [-1, 1]) {
+        ctx.beginPath();
+        ctx.moveTo(sd * 1.0, 2.6);
+        ctx.lineTo(sd * (1.2 + 2.3 * s.legs), NOZZLE);
+        ctx.lineTo(sd * (1.2 + 2.6 * s.legs), NOZZLE);
+        ctx.stroke();
+      }
+    }
+
+    if (s.T > 0.01) drawFlame(s.T, p);
+
+    // Fins
+    ctx.fillStyle = '#d9463b';
+    for (const sd of [-1, 1]) {
+      ctx.beginPath();
+      ctx.moveTo(sd * 1.2, 1.4);
+      ctx.lineTo(sd * 2.6, 4.9);
+      ctx.lineTo(sd * 1.1, 4.9);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Fuselage
+    const bg = ctx.createLinearGradient(-1.3, 0, 1.3, 0);
+    bg.addColorStop(0, '#8e9bb2');
+    bg.addColorStop(0.42, '#f5f8fc');
+    bg.addColorStop(0.75, '#c3cddd');
+    bg.addColorStop(1, '#6f7c93');
+    ctx.fillStyle = bg;
+    bodyPath();
+    ctx.fill();
+
+    // Red band, clipped to the body
+    ctx.save();
+    bodyPath();
+    ctx.clip();
+    ctx.fillStyle = '#d9463b';
+    ctx.fillRect(-1.5, -3.8, 3, 0.55);
+    ctx.restore();
+
+    // Window
+    ctx.fillStyle = '#18365f';
+    ctx.beginPath();
+    ctx.arc(0, -1.4, 0.6, 0, TAU);
+    ctx.fill();
+    ctx.strokeStyle = '#a9dcff';
+    ctx.lineWidth = 0.14;
+    ctx.stroke();
+
+    // Engine bell
+    ctx.fillStyle = '#3a4150';
+    ctx.beginPath();
+    ctx.moveTo(-0.9, 4.6);
+    ctx.lineTo(0.9, 4.6);
+    ctx.lineTo(1.25, NOZZLE);
+    ctx.lineTo(-1.25, NOZZLE);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // ---------- loop ----------
+  function frame(now) {
+    const p = wrap1((now - t0) / LOOP_MS);
+
+    drawSky(p);
+    drawEarth(p);
+    drawClouds(p);
+    drawPad(p);
+    drawEffects(p, 'back');
+    drawRocket(stateAt(p), p);
+    drawEffects(p, 'front');
+
+    requestAnimationFrame(frame);
+  }
+
+  layout();
+  window.addEventListener('resize', layout);
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

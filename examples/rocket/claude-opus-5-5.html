@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Rocket Loop</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const LOOP = 6;          // seconds
+  const HM = 8;            // max altitude in screen-heights
+  let W, H, dpr;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------- helpers ----------
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const sm = (e0, e1, v) => { const t = clamp((v - e0) / (e1 - e0), 0, 1); return t * t * (3 - 2 * t); };
+  const TAU = Math.PI * 2;
+  let seed = 1337;
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+  const mixRGB = (a, b, t) => a.map((v, i) => Math.round(lerp(v, b[i], t)));
+  const rgb = (c, a = 1) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+
+  // ---------- static data ----------
+  const stars = Array.from({ length: 260 }, () => ({
+    x: rnd(), y: rnd(), r: 0.4 + rnd() * 1.3, k: 1 + Math.floor(rnd() * 4), ph: rnd() * TAU
+  }));
+
+  const clouds = Array.from({ length: 34 }, () => {
+    const p = 0.6 + rnd() * 0.9;
+    const puffs = Array.from({ length: 5 + Math.floor(rnd() * 5) }, (_, i, arr) => ({
+      dx: (i / (arr.length - 1 || 1) - 0.5) * 1.6 + (rnd() - 0.5) * 0.3,
+      dy: (rnd() - 0.5) * 0.25,
+      r: 0.28 + rnd() * 0.32
+    }));
+    return { x: rnd() * 1.4 - 0.2, alt: 1.3 + rnd() * 3.8, p, s: 0.06 + rnd() * 0.09, puffs };
+  });
+
+  const continents = [];
+  for (let i = 0; i < 8; i++) {
+    const lon = (i / 8) * TAU + rnd() * 0.5, lat = (rnd() - 0.5) * 1.5;
+    const blobs = [];
+    for (let j = 0; j < 6; j++) {
+      blobs.push({ lon: lon + (rnd() - 0.5) * 0.5, lat: clamp(lat + (rnd() - 0.5) * 0.45, -1.3, 1.3), s: 0.07 + rnd() * 0.11 });
+    }
+    continents.push({ blobs, col: rnd() < 0.3 ? '#b59a5a' : '#3f9a4a' });
+  }
+  const earthClouds = Array.from({ length: 16 }, () => ({ lon: rnd() * TAU, lat: (rnd() - 0.5) * 2.2, s: 0.05 + rnd() * 0.09 }));
+
+  const puffs = Array.from({ length: 70 }, (_, i) => {
+    const landing = i % 2 === 1;
+    return {
+      b: landing ? 5.2 + rnd() * 0.5 : 0.3 + rnd() * 0.5,
+      dir: rnd() < 0.5 ? -1 : 1,
+      sp: 0.4 + rnd() * 0.9, rise: 0.3 + rnd() * 1.2, sz: 0.6 + rnd() * 0.8,
+      life: 1.4 + rnd() * 0.8
+    };
+  });
+
+  // ---------- timeline ----------
+  function altitude(t) {           // rocket base altitude in screen heights
+    if (t < 0.4) return 0;
+    if (t < 1.5) { const u = (t - 0.4) / 1.1; return HM * u * u; }
+    if (t < 4.3) return HM;
+    if (t < 5.6) { const u = (t - 4.3) / 1.3; return HM * (1 - u) * (1 - u); }
+    return 0;
+  }
+  function thrust(t) {
+    if (t < 0.25) return 0;
+    if (t < 0.4) return lerp(0, 0.7, (t - 0.25) / 0.15);
+    if (t < 1.6) return 1;
+    if (t < 1.9) return lerp(1, 0.2, (t - 1.6) / 0.3);
+    if (t < 4.0) return 0.2;
+    if (t < 4.3) return lerp(0.2, 0.9, (t - 4.0) / 0.3);
+    if (t < 5.55) return 0.9;
+    if (t < 5.65) return lerp(0.9, 0, (t - 5.55) / 0.1);
+    return 0;
+  }
+  const legDeploy = t => t < 0.45 ? 1 : t < 5.0 ? 1 - sm(0.45, 0.7, t) : sm(5.0, 5.3, t);
+
+  // ---------- drawing: Earth ----------
+  function drawEarth(cx, cy, R, t) {
+    const rot = TAU * t / LOOP;
+    // glow
+    const g = ctx.createRadialGradient(cx, cy, R * 0.97, cx, cy, R * 1.13);
+    g.addColorStop(0, 'rgba(120,190,255,0.75)');
+    g.addColorStop(0.35, 'rgba(80,150,255,0.28)');
+    g.addColorStop(1, 'rgba(60,120,255,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(cx, cy, R * 1.13, 0, TAU); ctx.fill();
+
+    ctx.save();
+    ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.clip();
+    const og = ctx.createRadialGradient(cx - R * 0.35, cy - R * 0.35, R * 0.1, cx, cy, R);
+    og.addColorStop(0, '#4fa6f0'); og.addColorStop(0.6, '#1f68c4'); og.addColorStop(1, '#0b2f6e');
+    ctx.fillStyle = og; ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
+
+    const blob = (lon, lat, s, color) => {
+      const phi = lon + rot, c = Math.cos(phi);
+      if (c < -0.05) return;
+      const px = cx + R * Math.cos(lat) * Math.sin(phi);
+      const py = cy - R * Math.sin(lat);
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.ellipse(px, py, R * s * Math.max(0.06, c) * Math.cos(lat * 0.6), R * s * 0.75 * Math.cos(lat * 0.5), 0, 0, TAU);
+      ctx.fill();
+    };
+    for (const cn of continents) for (const b of cn.blobs) blob(b.lon, b.lat, b.s, cn.col);
+    ctx.globalAlpha = 0.55;
+    for (const c of earthClouds) blob(c.lon - rot * 0.5 + rot * 0.5 + 0.3 * Math.sin(rot), c.lat, c.s, '#ffffff');
+    ctx.globalAlpha = 1;
+    // polar caps
+    ctx.fillStyle = 'rgba(240,248,255,0.9)';
+    ctx.beginPath(); ctx.ellipse(cx, cy - R, R * 0.45, R * 0.12, 0, 0, TAU); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(cx, cy + R, R * 0.5, R * 0.13, 0, 0, TAU); ctx.fill();
+    // night side shading
+    const sh = ctx.createLinearGradient(cx - R * 0.6, cy - R * 0.6, cx + R, cy + R);
+    sh.addColorStop(0, 'rgba(255,255,255,0.08)');
+    sh.addColorStop(0.5, 'rgba(0,0,20,0)');
+    sh.addColorStop(1, 'rgba(0,0,25,0.7)');
+    ctx.fillStyle = sh; ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
+    ctx.restore();
+  }
+
+  // ---------- drawing: Rocket ----------
+  function drawRocket(px, py, L, rot, thr, legs, t) {
+    ctx.save();
+    ctx.translate(px, py); ctx.rotate(rot);
+
+    if (thr > 0.01) {
+      const fl = L * (0.3 + 0.95 * thr) * (0.9 + 0.08 * Math.sin(t * 90) + 0.06 * Math.sin(t * 137));
+      const top = 0.48 * L, fw = L * (0.07 + 0.05 * thr);
+      ctx.save();
+      ctx.shadowColor = 'rgba(255,160,60,0.9)'; ctx.shadowBlur = L * 0.25;
+      const fg = ctx.createLinearGradient(0, top, 0, top + fl);
+      fg.addColorStop(0, 'rgba(255,255,235,1)');
+      fg.addColorStop(0.25, 'rgba(255,215,90,0.95)');
+      fg.addColorStop(0.6, 'rgba(255,110,30,0.75)');
+      fg.addColorStop(1, 'rgba(255,60,20,0)');
+      ctx.fillStyle = fg;
+      ctx.beginPath();
+      ctx.moveTo(-fw, top);
+      ctx.quadraticCurveTo(-fw * 1.4, top + fl * 0.45, 0, top + fl);
+      ctx.quadraticCurveTo(fw * 1.4, top + fl * 0.45, fw, top);
+      ctx.closePath(); ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';
+      ctx.beginPath(); ctx.ellipse(0, top + fl * 0.12, fw * 0.55, fl * 0.15, 0, 0, TAU); ctx.fill();
+      ctx.restore();
+    }
+
+    // legs
+    for (const s of [-1, 1]) {
+      const hx = s * 0.1 * L, hy = 0.26 * L;
+      const fx = lerp(s * 0.12 * L, s * 0.31 * L, legs), fy = lerp(0.44 * L, 0.5 * L, legs);
+      ctx.strokeStyle = '#3c424b'; ctx.lineWidth = Math.max(1.5, 0.028 * L); ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(fx, fy); ctx.stroke();
+      ctx.fillStyle = '#2b3038';
+      ctx.fillRect(fx - 0.035 * L, fy - 0.012 * L, 0.07 * L, 0.012 * L);
+    }
+
+    // fins
+    ctx.fillStyle = '#d33a2c';
+    for (const s of [-1, 1]) {
+      ctx.beginPath();
+      ctx.moveTo(s * 0.105 * L, 0.14 * L);
+      ctx.lineTo(s * 0.23 * L, 0.38 * L);
+      ctx.lineTo(s * 0.23 * L, 0.46 * L);
+      ctx.lineTo(s * 0.105 * L, 0.41 * L);
+      ctx.closePath(); ctx.fill();
+    }
+
+    // engine bell
+    ctx.fillStyle = '#4a5059';
+    ctx.beginPath();
+    ctx.moveTo(-0.07 * L, 0.4 * L); ctx.lineTo(0.07 * L, 0.4 * L);
+    ctx.lineTo(0.1 * L, 0.5 * L); ctx.lineTo(-0.1 * L, 0.5 * L);
+    ctx.closePath(); ctx.fill();
+
+    // body
+    const body = new Path2D();
+    body.moveTo(-0.11 * L, 0.42 * L);
+    body.lineTo(-0.11 * L, -0.2 * L);
+    body.quadraticCurveTo(-0.11 * L, -0.42 * L, 0, -0.5 * L);
+    body.quadraticCurveTo(0.11 * L, -0.42 * L, 0.11 * L, -0.2 * L);
+    body.lineTo(0.11 * L, 0.42 * L);
+    body.closePath();
+    const bg = ctx.createLinearGradient(-0.11 * L, 0, 0.11 * L, 0);
+    bg.addColorStop(0, '#aab1bb'); bg.addColorStop(0.4, '#ffffff'); bg.addColorStop(1, '#8e959f');
+    ctx.fillStyle = bg; ctx.fill(body);
+    ctx.save(); ctx.clip(body);
+    ctx.fillStyle = '#d33a2c';
+    ctx.fillRect(-0.2 * L, -0.55 * L, 0.4 * L, 0.31 * L);
+    ctx.fillRect(-0.2 * L, 0.22 * L, 0.4 * L, 0.05 * L);
+    ctx.fillStyle = 'rgba(0,0,0,0.12)';
+    ctx.fillRect(0.04 * L, -0.55 * L, 0.1 * L, 1.1 * L);
+    ctx.restore();
+
+    // window
+    ctx.fillStyle = '#5c6670';
+    ctx.beginPath(); ctx.arc(0, -0.07 * L, 0.06 * L, 0, TAU); ctx.fill();
+    const wg = ctx.createRadialGradient(-0.015 * L, -0.085 * L, 0.005 * L, 0, -0.07 * L, 0.045 * L);
+    wg.addColorStop(0, '#d9f6ff'); wg.addColorStop(1, '#2a8fd0');
+    ctx.fillStyle = wg;
+    ctx.beginPath(); ctx.arc(0, -0.07 * L, 0.045 * L, 0, TAU); ctx.fill();
+
+    ctx.restore();
+  }
+
+  // ---------- drawing: atmosphere scene ----------
+  const skyStops = [
+    [0,   [86, 166, 232], [196, 230, 255]],
+    [2.5, [24, 58, 138],  [82, 142, 212]],
+    [5.5, [2, 3, 12],     [10, 18, 45]],
+    [99,  [2, 3, 12],     [10, 18, 45]]
+  ];
+  function skyAt(alt) {
+    for (let i = 0; i < skyStops.length - 1; i++) {
+      const a = skyStops[i], b = skyStops[i + 1];
+      if (alt <= b[0]) {
+        const k = sm(a[0], b[0], alt);
+        return [mixRGB(a[1], b[1], k), mixRGB(a[2], b[2], k)];
+      }
+    }
+    return [skyStops[3][1], skyStops[3][2]];
+  }
+
+  function rocketLen() { return Math.min(H * 0.17, W * 0.26); }
+
+  function drawStars(t, alpha) {
+    if (alpha <= 0.01) return;
+    ctx.fillStyle = '#fff';
+    for (const s of stars) {
+      ctx.globalAlpha = alpha * (0.55 + 0.45 * Math.sin(TAU * s.k * t / LOOP + s.ph));
+      ctx.beginPath(); ctx.arc(s.x * W, s.y * H, s.r, 0, TAU); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawCloud(c, sx, sy) {
+    const S = W * c.s * (0.7 + c.p * 0.5);
+    ctx.fillStyle = 'rgba(205,214,232,0.9)';
+    for (const p of c.puffs) { ctx.beginPath(); ctx.arc(sx + p.dx * S, sy + p.dy * S + S * 0.12, p.r * S, 0, TAU); ctx.fill(); }
+    ctx.fillStyle = 'rgba(255,255,255,0.95)';
+    for (const p of c.puffs) { ctx.beginPath(); ctx.arc(sx + p.dx * S, sy + p.dy * S, p.r * S * 0.94, 0, TAU); ctx.fill(); }
+  }
+
+  function drawAtmosphere(t) {
+    const L = rocketLen();
+    const gy = H * 0.82;
+    const h = altitude(t) * H;
+    const camH = Math.max(0, h - H * 0.3);
+    const alt = camH / H;
+    const padX = W / 2;
+    const padH = 0.05 * L;
+    const groundY = gy + camH;
+
+    const shakeAmp = L * 0.025 * (sm(0.3, 0.45, t) * (1 - sm(0.55, 1.1, t)) + 0.6 * sm(5.25, 5.45, t) * (1 - sm(5.5, 5.7, t)));
+    ctx.save();
+    ctx.translate(shakeAmp * Math.sin(t * 97), shakeAmp * Math.cos(t * 113));
+
+    const [top, bot] = skyAt(alt);
+    const sg = ctx.createLinearGradient(0, -20, 0, H + 20);
+    sg.addColorStop(0, rgb(top)); sg.addColorStop(1, rgb(bot));
+    ctx.fillStyle = sg; ctx.fillRect(-40, -40, W + 80, H + 80);
+
+    drawStars(t, sm(3, 6.5, alt));
+
+    // Earth curvature high up
+    const q = sm(4.5, HM - 0.3, alt);
+    if (q > 0) {
+      const R = 3 * W;
+      const topY = lerp(1.7 * H, 0.95 * H, q);
+      drawEarth(W / 2, topY + R, R, t);
+    }
+
+    // ground
+    if (groundY - 0.6 * H < H) {
+      // far mountains
+      ctx.fillStyle = '#7d9cc0';
+      ctx.beginPath(); ctx.moveTo(-40, groundY);
+      for (let i = 0; i <= 60; i++) {
+        const u = i / 60;
+        const y = groundY - H * (0.12 + 0.06 * Math.sin(u * 9.1 + 1) + 0.04 * Math.sin(u * 23.7));
+        ctx.lineTo(u * (W + 80) - 40, y);
+      }
+      ctx.lineTo(W + 40, groundY); ctx.closePath(); ctx.fill();
+      // near hills
+      ctx.fillStyle = '#4c8f4a';
+      ctx.beginPath(); ctx.moveTo(-40, groundY);
+      for (let i = 0; i <= 60; i++) {
+        const u = i / 60;
+        const flat = Math.abs(u - 0.5) < 0.16 ? 0 : 1;
+        const y = groundY - H * flat * (0.04 + 0.03 * Math.sin(u * 14.3 + 2) + 0.015 * Math.sin(u * 41));
+        ctx.lineTo(u * (W + 80) - 40, y);
+      }
+      ctx.lineTo(W + 40, groundY); ctx.closePath(); ctx.fill();
+      const gg = ctx.createLinearGradient(0, groundY, 0, groundY + H * 0.3);
+      gg.addColorStop(0, '#3e7a3d'); gg.addColorStop(1, '#244a26');
+      ctx.fillStyle = gg; ctx.fillRect(-40, groundY, W + 80, H * 0.6);
+
+      // concrete apron
+      ctx.fillStyle = '#8b8f94';
+      ctx.beginPath();
+      ctx.ellipse(padX, groundY + 2, L * 1.1, L * 0.07, 0, 0, TAU); ctx.fill();
+
+      // tower
+      const tx = padX - 0.5 * L, tw = 0.12 * L, th = 1.2 * L;
+      ctx.strokeStyle = '#b8482f'; ctx.lineWidth = Math.max(1, L * 0.012);
+      ctx.beginPath();
+      ctx.moveTo(tx - tw, groundY); ctx.lineTo(tx - tw, groundY - th);
+      ctx.moveTo(tx, groundY); ctx.lineTo(tx, groundY - th);
+      const n = 10;
+      for (let i = 0; i < n; i++) {
+        const y0 = groundY - th * i / n, y1 = groundY - th * (i + 1) / n;
+        ctx.moveTo(tx - tw, y0); ctx.lineTo(tx, y1);
+        ctx.moveTo(tx, y0); ctx.lineTo(tx - tw, y1);
+        ctx.moveTo(tx - tw, y1); ctx.lineTo(tx, y1);
+      }
+      ctx.stroke();
+      // arm (swings away on launch, back on landing)
+      const armOpen = 1 - legDeploy(t) * (1 - sm(0.2, 0.35, t)) ;
+      const armA = lerp(0, -1.2, clamp(armOpen, 0, 1));
+      ctx.save();
+      ctx.translate(tx, groundY - th * 0.72); ctx.rotate(armA);
+      ctx.fillStyle = '#9c3d28'; ctx.fillRect(0, -L * 0.015, L * 0.38, L * 0.03);
+      ctx.restore();
+      // blinking light
+      const blink = Math.sin(TAU * 6 * t / LOOP) > 0.3;
+      ctx.fillStyle = blink ? '#ff3b30' : '#5a1a16';
+      ctx.beginPath(); ctx.arc(tx - tw / 2, groundY - th - L * 0.02, Math.max(2, L * 0.018), 0, TAU); ctx.fill();
+
+      // pad slab
+      ctx.fillStyle = '#5f646b';
+      ctx.fillRect(padX - 0.42 * L, groundY - padH, 0.84 * L, padH);
+      ctx.fillStyle = '#e6c229';
+      for (let i = 0; i < 7; i++) ctx.fillRect(padX - 0.42 * L + i * 0.12 * L, groundY - padH, 0.06 * L, padH * 0.3);
+      // landing glow under rocket
+      const glowA = thrust(t) * (1 - sm(0, 0.6, h / H));
+      if (glowA > 0.01) {
+        const lg = ctx.createRadialGradient(padX, groundY - padH, 0, padX, groundY - padH, L * 0.8);
+        lg.addColorStop(0, `rgba(255,190,90,${0.55 * glowA})`); lg.addColorStop(1, 'rgba(255,150,60,0)');
+        ctx.fillStyle = lg; ctx.fillRect(padX - L, groundY - padH - L, 2 * L, 2 * L);
+      }
+    }
+
+    // smoke (world-anchored, periodic)
+    for (const p of puffs) {
+      const age = (((t - p.b) % LOOP) + LOOP) % LOOP;
+      if (age > p.life) continue;
+      const k = age / p.life;
+      const spread = 1 - Math.exp(-age * 2.2);
+      const sx = padX + p.dir * L * (0.15 + 1.7 * spread * p.sp);
+      const sy = groundY - padH - L * (0.04 + age * 0.18 * p.rise);
+      if (sy - L > H) continue;
+      const r = L * (0.07 + 0.28 * (1 - Math.exp(-age * 1.6))) * p.sz;
+      ctx.fillStyle = `rgba(235,235,238,${0.7 * (1 - k) * (1 - k * 0.3)})`;
+      ctx.beginPath(); ctx.arc(sx, sy, r, 0, TAU); ctx.fill();
+    }
+
+    // clouds behind
+    const cloudPos = c => [c.x * W, gy - (c.alt * H - camH) * c.p];
+    for (const c of clouds) if (c.p <= 1.05) { const [cx, cy] = cloudPos(c); if (cy > -H * 0.3 && cy < H * 1.3) drawCloud(c, cx, cy); }
+
+    // rocket
+    const baseY = groundY - padH - h;
+    drawRocket(padX, baseY - 0.5 * L, L, 0, thrust(t), legDeploy(t), t);
+
+    // clouds in front
+    for (const c of clouds) if (c.p > 1.05) { const [cx, cy] = cloudPos(c); if (cy > -H * 0.3 && cy < H * 1.3) drawCloud(c, cx, cy); }
+
+    ctx.restore();
+    return { rocketCY: baseY - 0.5 * L + camH * 0, L };
+  }
+
+  // ---------- drawing: space scene ----------
+  function drawSpace(t) {
+    const La = rocketLen();
+    const gy = H * 0.82, padH = 0.05 * La;
+    const atmoRocketCY = gy - 0.3 * H - padH - 0.5 * La;   // where the atmo scene puts the rocket at max altitude
+    const alt0 = 0.95 * H - atmoRocketCY;
+
+    const z = t < 3 ? sm(1.45, 2.1, t) : 1 - sm(3.75, 4.35, t);
+    const rn = Math.min(W, H) * 0.26;
+    const R = lerp(3 * W, rn, z);
+    const topY = lerp(0.95 * H, H / 2 - rn, z);
+    const cx = W / 2, cy = topY + R;
+    const orbit = lerp(alt0, rn * 0.4, z);
+    const L = lerp(La, rn * 0.28, z);
+
+    const bgG = ctx.createRadialGradient(W * 0.5, H * 0.5, 0, W * 0.5, H * 0.5, Math.max(W, H) * 0.8);
+    bgG.addColorStop(0, '#0a1030'); bgG.addColorStop(1, '#010208');
+    ctx.fillStyle = bgG; ctx.fillRect(0, 0, W, H);
+    drawStars(t, 1);
+
+    // sun glow & moon appear when zoomed out
+    if (z > 0.01) {
+      ctx.globalAlpha = z;
+      const sg = ctx.createRadialGradient(W * 0.08, H * 0.1, 0, W * 0.08, H * 0.1, Math.min(W, H) * 0.35);
+      sg.addColorStop(0, 'rgba(255,240,200,0.55)'); sg.addColorStop(1, 'rgba(255,220,160,0)');
+      ctx.fillStyle = sg; ctx.fillRect(0, 0, W, H);
+      const mx = W * 0.86, my = H * 0.78, mr = rn * 0.13;
+      const mg = ctx.createRadialGradient(mx - mr * 0.4, my - mr * 0.4, mr * 0.1, mx, my, mr);
+      mg.addColorStop(0, '#f2f2f2'); mg.addColorStop(1, '#7c7f88');
+      ctx.fillStyle = mg; ctx.beginPath(); ctx.arc(mx, my, mr, 0, TAU); ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+
+    drawEarth(cx, cy, R, t);
+
+    // orbit
+    const v = sm(1.9, 3.9, t);
+    const a = -Math.PI / 2 + TAU * v;
+    const rr = R + orbit;
+    if (z > 0.01) {
+      ctx.save();
+      ctx.globalAlpha = 0.25 * z;
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.2; ctx.setLineDash([4, 7]);
+      ctx.beginPath(); ctx.arc(cx, cy, rr, 0, TAU); ctx.stroke();
+      ctx.setLineDash([]);
+      if (v > 0.001) {
+        ctx.globalAlpha = 0.7 * z;
+        const tg = ctx.createLinearGradient(cx - rr, cy, cx + rr, cy);
+        ctx.strokeStyle = 'rgba(255,200,120,0.9)'; ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.arc(cx, cy, rr, Math.max(-Math.PI / 2, a - 1.2), a); ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    const k = sm(0, 0.12, v) * (1 - sm(0.88, 1, v));
+    const rot = a + Math.PI / 2 + k * Math.PI / 2;
+    drawRocket(cx + rr * Math.cos(a), cy + rr * Math.sin(a), L, rot, thrust(t) * lerp(1, 0.7, z), legDeploy(t), t);
+  }
+
+  // ---------- main loop ----------
+  function frame(now) {
+    const t = (now / 1000) % LOOP;
+    const spaceA = sm(1.45, 1.7, t) * (1 - sm(4.3, 4.55, t));
+    if (spaceA < 1) drawAtmosphere(t);
+    if (spaceA > 0) {
+      ctx.save();
+      ctx.globalAlpha = spaceA;
+      if (spaceA < 1) {
+        // draw space into an offscreen layer for clean crossfade
+        layer.width = canvas.width; layer.height = canvas.height;
+        const main = ctx;
+        lctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        swap(lctx); drawSpace(t); swap(main);
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.drawImage(layer, 0, 0);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      } else {
+        drawSpace(t);
+      }
+      ctx.restore();
+    }
+    requestAnimationFrame(frame);
+  }
+
+  const layer = document.createElement('canvas');
+  const lctx = layer.getContext('2d');
+  const mainCtx = ctx;
+  let ctxRef = mainCtx;
+  function swap(c) { ctxRef = c; }
+  // route all drawing through the current context
+  const handler = {
+    get(_, prop) { const v = ctxRef[prop]; return typeof v === 'function' ? v.bind(ctxRef) : v; },
+    set(_, prop, val) { ctxRef[prop] = val; return true; }
+  };
+  // eslint-disable-next-line no-func-assign
+  var ctxProxy = new Proxy({}, handler);
+  // rebind ctx used by drawing functions
+  Object.defineProperty(window, '__rocketCtx', { value: ctxProxy });
+  ctxOverride();
+  function ctxOverride() { ctxHolder.ctx = ctxProxy; }
+  var ctxHolder = {};
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
